@@ -103,9 +103,11 @@ function render(){
  }
  if(id&&online)status.textContent=owner?'Получатель подключён':items.length?'Файлы для скачивания':'Ожидаем файлы'
 }
-function publish(){
- if(!online||!owner)return
- archive=items.length?zipItem(items,hex(random(12))):null
+function publish(changed=true){
+ if(!owner)return
+ if(changed)archive=null
+ if(!online)return
+ if(items.length&&!archive)archive=zipItem(items,hex(random(12)))
  // Keep each encrypted manifest page below the WebSocket frame limit.
  const list=items.map(({path,size,id,dir})=>({path,size,id,dir}))
  let offset=0
@@ -137,13 +139,15 @@ async function nextFile(group){
   if(batch!==group)return writer.abort()
   const j=begin(item,hex(random(16)))
   j.writer=writer
-  send({get:item.id,request:j.request})
+  if(online)send({get:item.id,request:j.request})
   return
  }
  if(batch===group){batch=null;render();toast('Все файлы сохранены в папку '+group.root.name)}
 }
 function errorPage(message){
- stopped=true;online=false;items=[];render()
+ stopped=true;online=false
+ if(job||batch)fail(false)
+ items=[];render()
  $('session').hidden=create.hidden=drop.hidden=$('progress').hidden=true
  $('title').textContent='Канал недоступен'
  $('intro').textContent=message
@@ -168,28 +172,49 @@ if(id){
  $('intro').textContent='Проверяем доступ к каналу'
  init()
 }
+let incoming=Promise.resolve(),generation=0,joined=false,attempt=0,lastDone
 function connect(){
  const sock=ws=new WebSocket('wss://'+location.host+'/socket')
  sock.binaryType='arraybuffer'
+ let probe=Date.now(),authenticated=false
+ const timer=setInterval(()=>{
+  if(probe&&Date.now()-probe>45000){disconnect();return}
+  if(authenticated&&!probe&&sock.readyState===1){
+   probe=Date.now()
+   sock.send('ping')
+  }
+ },12000)
  sock.onopen=()=>sock.send(JSON.stringify({id,token,invite,create:!id}))
- let incoming=Promise.resolve()
  sock.onmessage=e=>{
+  probe=0
   incoming=incoming.then(async()=>{
    if(ws!==sock||sock.readyState!==1)return
-   if(typeof e.data==='string')return control(JSON.parse(e.data))
+   if(typeof e.data==='string'){
+    const msg=JSON.parse(e.data)
+    if(msg.pong)return
+    if(msg.id)authenticated=true
+    return control(msg)
+   }
    const data=await decrypt(e.data)
    if(ws===sock&&sock.readyState===1)await receive(data)
   }).catch(()=>{fail();toast('Не удалось проверить или записать данные')})
  }
- sock.onclose=()=>{
+ function disconnect(){
+  clearInterval(timer)
+  if(ws!==sock)return
+  ws=null
+  sock.close()
   if(stopped)return
   offline()
   if(!id){create.disabled=false;toast('Нет связи с сервером. Попробуйте ещё раз');return}
   status.textContent='Восстанавливаем соединение…'
-  setTimeout(connect,2500)
+  setTimeout(connect,Math.min(10000,1000*2**attempt++))
  }
+ sock.onclose=disconnect
 }
 function control(msg){
+ // A broken TCP session may still occupy our slot until the relay heartbeat expires.
+ if(msg.error==='duplicate'&&joined){ws.close();return}
  if(msg.error)return errorPage({
   duplicate:'Канал уже открыт в другой вкладке.',
   locked:'Канал уже закреплён за другим получателем.',
@@ -198,6 +223,7 @@ function control(msg){
   busy:'Сервис занят. Повторите попытку позже.'
  }[msg.error])
  if(msg.id){
+  joined=true;attempt=0
   id=msg.id;owner=msg.role===0
   localStorage.setItem('ft:'+id,token)
   history.replaceState(null,'','/trans/'+id+'#'+secret)
@@ -210,14 +236,23 @@ function control(msg){
   offline()
   if(!owner&&navigator.serviceWorker)navigator.serviceWorker.register('/sw.js').catch(()=>{})
  }else if(msg.online){
-  online=true;render();publish()
+  online=true;render()
+  if(owner)publish(false)
+  else {
+   const active=job?.writer?job:null
+   send({sync:true,request:active?.request,get:active?.item.id,offset:active?.bytes,completed:lastDone})
+  }
  }else offline()
 }
 function offline(){
- online=false
- pending=[];archive=null
- if(job||batch)fail(false)
- if(!owner)items=[]
+ online=false;generation++
+ pending=[]
+ if(job){
+  job.paused=true
+  $('direction').textContent='Пауза · ждём соединения'
+  $('speed').textContent='0 Б/с'
+ }
+ if(!owner&&!job&&!batch){items=[];archive=null}
  status.textContent=owner?'Ожидаем получателя':'Ожидаем отправителя'
  render()
 }
@@ -225,14 +260,14 @@ function offline(){
 // Ordered authenticated messages. Binary frames bind each chunk to its request and offset.
 let outgoing=Promise.resolve()
 function send(message){
- const socket=ws,iv=random(12)
+ const socket=ws,epoch=generation,iv=random(12)
  const bytes=message instanceof Uint8Array?message:encode(JSON.stringify(message))
  const encrypted=crypto.subtle.encrypt({name:'AES-GCM',iv},key,bytes)
  outgoing=outgoing.then(async()=>{
   const body=new Uint8Array(await encrypted)
   const packet=new Uint8Array(12+body.length)
   packet.set(iv);packet.set(body,12)
-  if(online&&socket===ws&&socket.readyState===1)socket.send(packet)
+  if(online&&epoch===generation&&socket===ws&&socket.readyState===1)socket.send(packet)
  }).catch(()=>socket.close())
  return outgoing
 }
@@ -240,17 +275,23 @@ async function decrypt(packet){
  return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(packet,0,12)},key,new Uint8Array(packet,12)))
 }
 function begin(item,request){
- job={item,request,bytes:0,sent:0,time:performance.now(),last:0}
- $('progress').hidden=false
- $('direction').textContent=(owner?'Отдача':'Приём')+(item.zip?' ZIP':batch?' · '+batch.index+' из '+batch.entries.length:'')
- $('speed').textContent='0 Б/с'
+ job={item,request,bytes:0,sent:0,frames:new Map(),paused:!online}
+ showTransfer()
  update(0);render()
  return job
+}
+function showTransfer(){
+ const {item}=job
+ job.paused=!online;job.time=performance.now();job.last=job.bytes
+ $('progress').hidden=false
+ $('direction').textContent=(owner?'Отдача':'Приём')+(item.zip?' ZIP':batch?' · '+batch.index+' из '+batch.entries.length:'')
+ if(!online)$('direction').textContent='Пауза · ждём соединения'
+ $('speed').textContent='0 Б/с'
 }
 function update(bytes,end=false){
  const j=job, total=j.item.size, now=performance.now()
  j.bytes=bytes
- if(now-j.time>350||(end&&j.last===0)){
+ if(!j.paused&&(now-j.time>350||(end&&j.last===0))){
   $('speed').textContent=size((bytes-j.last)*1000/Math.max(1,now-j.time))+'/с'
   j.last=bytes;j.time=now
  }
@@ -281,7 +322,8 @@ async function download(item){
    j.writer=await handle.createWritable()
   }else j.writer=await streamDownload(item)
   if(job!==j)return j.writer.abort()
-  send({get:item.id,request:j.request})
+  if(online&&j.paused)showTransfer()
+  if(online)send({get:item.id,request:j.request})
  }catch(e){
   if(job===j)fail(false)
   if(e.name!=='AbortError')toast('Не удалось начать загрузку. Попробуйте Chrome или Edge на компьютере.')
@@ -327,7 +369,7 @@ async function pump(j){
  if(j.running)return
  j.running=true
  try{
-  while(job===j&&j.sent-j.bytes<16*chunk&&j.sent<j.item.size){
+  while(job===j&&!j.paused&&j.sent-j.bytes<16*chunk&&j.sent<j.item.size){
    const start=j.sent
    const slice=j.reader?await readZip(j,Math.min(chunk,j.item.size-start)):
     await j.item.file.slice(start,start+chunk).arrayBuffer()
@@ -337,26 +379,62 @@ async function pump(j){
    frame.set(encode(j.request),1)
    new DataView(frame.buffer).setUint32(33,start/chunk)
    frame.set(new Uint8Array(slice),37)
+   // The ZIP reader is forward-only. Keep just the unacknowledged window.
+   j.frames.set(start,frame)
    j.sent+=slice.byteLength
-   send(frame)
+   if(!j.paused)send(frame)
   }
   if(j.sent===j.item.size&&!j.finished&&job===j){
    if(j.reader&&(j.tail?.length||!(await j.reader.read()).done))throw Error('ZIP length mismatch')
    if(job!==j)return
-   j.finished=true;send({request:j.request,end:true})
+   j.finished=true
+   if(!j.paused)send({request:j.request,end:true})
   }
  }catch{if(job===j)fail()}finally{j.running=false}
+}
+function acknowledge(j,offset){
+ if(!Number.isSafeInteger(offset)||offset<j.bytes||offset>j.sent||
+    (offset!==j.item.size&&offset%chunk!==0))throw Error('Invalid offset')
+ for(const start of j.frames.keys())if(start<offset)j.frames.delete(start)
+ update(offset)
+}
+function synchronize(msg){
+ const j=job
+ if(j&&j.request!==msg.request){
+  if(msg.completed===j.request&&j.finished)update(j.sent,true)
+  else fail(false)
+ }
+ if(!msg.request)return
+ if(!job){
+  if(msg.offset!==0)return send({request:msg.request,cancel:true})
+  send({request:msg.request,ready:true})
+  return startSending(msg)
+ }
+ if(j.item.id!==msg.get)return fail()
+ acknowledge(j,msg.offset)
+ showTransfer()
+ send({request:j.request,ready:true})
+ for(const frame of j.frames.values())send(frame)
+ if(j.finished)send({request:j.request,end:true})
+ else pump(j)
+}
+function startSending(msg){
+ const item=archive?.id===msg.get&&!reading?archive:items.find(i=>!i.dir&&i.id===msg.get)
+ if(!item||job)return send({request:msg.request,cancel:true})
+ const transfer=begin(item,msg.request)
+ if(item.zip)transfer.reader=item.open()
+ pump(transfer)
 }
 const decode=bytes=>new TextDecoder().decode(bytes)
 async function receive(data){
  const j=job
  if(data[0]===0){
-  if(owner||!j||decode(data.subarray(1,33))!==j.request)return
+  if(owner||!j||j.paused||decode(data.subarray(1,33))!==j.request)return
   if(new DataView(data.buffer).getUint32(33)*chunk!==j.bytes||
      data.length-37!==Math.min(chunk,j.item.size-j.bytes))return fail()
   const count=j.bytes+data.length-37
   await j.writer.write(data.slice(37))
-  if(j===job){update(count);send({request:j.request,ack:count})}
+  if(j===job){update(count);if(online)send({request:j.request,ack:count})}
   return
  }
  const msg=JSON.parse(decode(data))
@@ -374,25 +452,24 @@ async function receive(data){
    {name:'FileTrans.zip',size:msg.archive.size,id:msg.archive.id,zip:true}:null
   render();return
  }
- if(owner&&msg.get){
-  const item=archive?.id===msg.get&&!reading?archive:items.find(i=>!i.dir&&i.id===msg.get)
-  if(!item||j)return send({request:msg.request,cancel:true})
-  const transfer=begin(item,msg.request)
-  if(item.zip)transfer.reader=item.open()
-  pump(transfer);return
- }
+ if(owner&&msg.sync)return synchronize(msg)
+ if(owner&&msg.get)return startSending(msg)
  if(!j||msg.request!==j.request)return
  if(msg.cancel)return fail(false)
+ if(!owner&&msg.ready)return showTransfer()
+ if(j.paused)return
  if(owner){
   if(msg.done&&j.sent===j.item.size)return update(j.sent,true)
   if(Number.isSafeInteger(msg.ack)&&msg.ack>j.bytes&&msg.ack<=j.sent){
-   update(msg.ack);pump(j)
+   acknowledge(j,msg.ack);pump(j)
   }
  }else if(msg.end){
   if(j.bytes!==j.item.size)return fail()
   await j.writer.close()
   if(j===job){
-   send({request:j.request,done:true});update(j.bytes,true)
+   lastDone=j.request
+   if(online)send({request:j.request,done:true})
+   update(j.bytes,true)
    if(batch)await nextFile(batch)
   }
  }

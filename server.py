@@ -78,6 +78,9 @@ async def socket(request):
             await sessions[other].send_json(dict(online=True))
         async with asyncio.timeout(expires-time.time()):
             async for msg in ws:
+                if msg.type == WSMsgType.TEXT and msg.data == 'ping':
+                    await ws.send_json(dict(pong=True))
+                    continue
                 if msg.type != WSMsgType.BINARY or (role and len(msg.data) > 1024):
                     break
                 peer = sessions.get(other)
