@@ -1,3 +1,4 @@
+import {allocatePaths,collect,maxEntries,validPath,zipItem,readZip,newFolder,destination} from './folders.js'
 import {icon} from './visual.js'
 const $=id=>document.getElementById(id)
 const drop=$('drop'), create=$('create'), status=$('status'), dialog=document.querySelector('dialog')
@@ -30,43 +31,116 @@ function size(n){
  const i=Math.min(3,Math.max(0,Math.floor(Math.log2(n||1)/10)))
  return (n/1024**i).toLocaleString('ru',{maximumFractionDigits:2})+' '+['Б','КБ','МБ','ГБ'][i]
 }
-function add(files){
- if(!owner)return
- for(const file of files){
-  if(file.size>limit){toast('Размер одного файла не должен превышать 50 ГБ');continue}
-  if(items.length>=200){toast('В канале может быть до 200 файлов');break}
-  items.push({file,name:file.name,size:file.size,id:hex(random(12))})
- }
- render();publish()
+let archive,reading=false,batch,visible=100,pending=[]
+function fromFiles(files){
+ return Array.from(files,file=>({file,path:file.webkitRelativePath||file.name}))
 }
-drop.onclick=()=>$('input').click()
-$('input').onchange=e=>{add(e.target.files);e.target.value=''}
+async function add(load){
+ if(!owner||reading||job?.item.zip)return
+ reading=true;render()
+ try{
+  const entries=await load()
+  if(!entries.length)throw Error('Не найдено файлов. Попробуйте перетащить папку.')
+  if(items.length+entries.length>maxEntries)throw Error('В канале может быть до 5 000 объектов')
+  if(entries.some(e=>e.file?.size>limit))throw Error('Набор не добавлен. Размер одного файла ограничен 50 ГБ')
+  const added=allocatePaths(items,entries)
+  if(added.some((e,i)=>e.path!==entries[i].path))toast('Повторяющиеся или недопустимые имена изменены')
+  items.push(...added.map(entry=>({...entry,id:hex(random(12))})))
+  publish()
+ }catch(e){toast(e.name==='Error'?e.message:'Не удалось прочитать папку. Проверьте права доступа.')}
+ finally{reading=false;render()}
+}
+drop.onclick=e=>{
+ if(!reading&&!job?.item.zip)$(e.target.closest('#folder')?'folderInput':'input').click()
+}
+for(const input of [$('input'),$('folderInput')]){
+ input.onchange=()=>{
+  const files=fromFiles(input.files)
+  input.value=''
+  add(()=>files)
+ }
+}
 window.ondragover=e=>{e.preventDefault();drop.classList.add('over')}
 window.ondragleave=()=>drop.classList.remove('over')
-window.ondrop=e=>{e.preventDefault();window.ondragleave();add(e.dataTransfer.files)}
+window.ondrop=e=>{
+ e.preventDefault();window.ondragleave()
+ const list=Array.from(e.dataTransfer.items).filter(i=>i.kind==='file')
+ const entries=list.map(i=>i.webkitGetAsEntry?.())
+ const files=fromFiles(e.dataTransfer.files)
+ add(()=>entries.length&&entries.every(Boolean)?collect(entries,maxEntries-items.length):files)
+}
 function render(){
- $('cancel').hidden=!job
+ const busy=!!job||!!batch
+ $('cancel').hidden=!busy
+ $('downloads').hidden=owner||!online||!items.length||busy
+ $('zip').hidden=!archive
+ $('saveFolder').hidden=!window.showDirectoryPicker
+ $('summary').hidden=!items.length&&!reading
+ $('summary').textContent=reading?'Читаем папку…':'Объектов: '+items.length+' · '+size(items.reduce((n,x)=>n+x.size,0))
  drop.classList.toggle('compact',!!items.length)
- $('files').replaceChildren(...items.map(item=>{
+ $('files').replaceChildren(...items.slice(0,visible).map(item=>{
   const row=document.createElement('div')
   row.className='row'
   row.innerHTML='<i>'+icon('file')+'</i><div><strong></strong><small></small></div><button></button>'
-  row.querySelector('strong').textContent=item.name
-  row.querySelector('small').textContent=size(item.size)
+  row.querySelector('strong').textContent=row.title=item.path
+  row.querySelector('small').textContent=item.dir?'Пустая папка':size(item.size)
   const btn=row.querySelector('button')
   btn.innerHTML=owner?icon('x'):icon('down')+'Скачать'
+  btn.hidden=!owner&&item.dir
   btn.setAttribute('aria-label',owner?'Убрать файл':'Скачать')
-  btn.disabled=owner?job?.item===item:!!job||!online
+  btn.disabled=owner?reading||!!job?.item.zip||job?.item===item:busy||!online
   btn.onclick=()=>{
    if(!owner)return download(item)
    items=items.filter(x=>x!==item);render();publish()
   }
   return row
  }))
+ if(items.length>visible){
+  const more=document.createElement('button')
+  more.id='more';more.textContent='Показать ещё'
+  more.onclick=()=>{visible+=100;render()}
+  $('files').append(more)
+ }
  if(id&&online)status.textContent=owner?'Получатель подключён':items.length?'Файлы для скачивания':'Ожидаем файлы'
 }
 function publish(){
- if(online&&owner)send({list:items.map(({name,size,id})=>({name,size,id}))})
+ if(!online||!owner)return
+ archive=items.length?zipItem(items,hex(random(12))):null
+ // Keep each encrypted manifest page below the WebSocket frame limit.
+ const list=items.map(({path,size,id,dir})=>({path,size,id,dir}))
+ let offset=0
+ while(list.length-offset>100){
+  send({page:list.slice(offset,offset+100)})
+  offset+=100
+ }
+ send({list:list.slice(offset),archive})
+}
+$('zip').onclick=()=>download(archive)
+$('saveFolder').onclick=async()=>{
+ const group=batch={entries:items.slice(),index:0}
+ render()
+ try{
+  const parent=await showDirectoryPicker({mode:'readwrite'})
+  if(batch!==group)return
+  group.root=await newFolder(parent)
+  await nextFile(group)
+ }catch(e){
+  if(batch===group)fail(false)
+  if(e.name!=='AbortError')toast('Не удалось сохранить папку')
+ }
+}
+async function nextFile(group){
+ while(batch===group&&group.index<group.entries.length){
+  const item=group.entries[group.index++]
+  const writer=await destination(group.root,item)
+  if(!writer)continue
+  if(batch!==group)return writer.abort()
+  const j=begin(item,hex(random(16)))
+  j.writer=writer
+  send({get:item.id,request:j.request})
+  return
+ }
+ if(batch===group){batch=null;render();toast('Все файлы сохранены в папку '+group.root.name)}
 }
 function errorPage(message){
  stopped=true;online=false;items=[];render()
@@ -141,7 +215,8 @@ function control(msg){
 }
 function offline(){
  online=false
- if(job)fail(false)
+ pending=[];archive=null
+ if(job||batch)fail(false)
  if(!owner)items=[]
  status.textContent=owner?'Ожидаем получателя':'Ожидаем отправителя'
  render()
@@ -167,7 +242,7 @@ async function decrypt(packet){
 function begin(item,request){
  job={item,request,bytes:0,sent:0,time:performance.now(),last:0}
  $('progress').hidden=false
- $('direction').textContent=owner?'Отдача':'Приём'
+ $('direction').textContent=(owner?'Отдача':'Приём')+(item.zip?' ZIP':batch?' · '+batch.index+' из '+batch.entries.length:'')
  $('speed').textContent='0 Б/с'
  update(0);render()
  return job
@@ -189,9 +264,11 @@ function update(bytes,end=false){
  }
 }
 function fail(notify=true){
- if(!job)return
+ batch=null
+ if(!job){$('direction').textContent='Передача прервана';render();return}
  const j=job;job=null
  if(notify&&online)send({request:j.request,cancel:true})
+ j.reader?.cancel().catch(()=>{})
  j.writer?.abort().catch(()=>{})
  $('direction').textContent='Передача прервана'
  render()
@@ -252,7 +329,8 @@ async function pump(j){
  try{
   while(job===j&&j.sent-j.bytes<16*chunk&&j.sent<j.item.size){
    const start=j.sent
-   const slice=await j.item.file.slice(start,start+chunk).arrayBuffer()
+   const slice=j.reader?await readZip(j,Math.min(chunk,j.item.size-start)):
+    await j.item.file.slice(start,start+chunk).arrayBuffer()
    if(job!==j)return
    if(!slice.byteLength)throw Error()
    const frame=new Uint8Array(37+slice.byteLength)
@@ -263,6 +341,8 @@ async function pump(j){
    send(frame)
   }
   if(j.sent===j.item.size&&!j.finished&&job===j){
+   if(j.reader&&(j.tail?.length||!(await j.reader.read()).done))throw Error('ZIP length mismatch')
+   if(job!==j)return
    j.finished=true;send({request:j.request,end:true})
   }
  }catch{if(job===j)fail()}finally{j.running=false}
@@ -280,14 +360,26 @@ async function receive(data){
   return
  }
  const msg=JSON.parse(decode(data))
- if(!owner&&msg.list){
-  items=msg.list.filter(x=>Number.isSafeInteger(x.size)&&x.size>=0&&x.size<=limit)
+ if(!owner&&(msg.page||msg.list)){
+  const page=msg.page||msg.list
+  if(!Array.isArray(page)||pending.length+page.length>maxEntries)throw Error()
+  for(const entry of page){
+   const path=entry.path??entry.name
+   if(!validPath(path)||!Number.isSafeInteger(entry.size)||entry.size<0||entry.size>limit)throw Error()
+   pending.push({id:entry.id,path,name:path.split('/').pop(),size:entry.size,dir:!!entry.dir})
+  }
+  if(msg.page)return
+  items=pending;pending=[]
+  archive=msg.archive&&Number.isSafeInteger(msg.archive.size)&&msg.archive.size>0?
+   {name:'FileTrans.zip',size:msg.archive.size,id:msg.archive.id,zip:true}:null
   render();return
  }
  if(owner&&msg.get){
-  const item=items.find(i=>i.id===msg.get)
+  const item=archive?.id===msg.get&&!reading?archive:items.find(i=>!i.dir&&i.id===msg.get)
   if(!item||j)return send({request:msg.request,cancel:true})
-  pump(begin(item,msg.request));return
+  const transfer=begin(item,msg.request)
+  if(item.zip)transfer.reader=item.open()
+  pump(transfer);return
  }
  if(!j||msg.request!==j.request)return
  if(msg.cancel)return fail(false)
@@ -299,6 +391,9 @@ async function receive(data){
  }else if(msg.end){
   if(j.bytes!==j.item.size)return fail()
   await j.writer.close()
-  if(j===job){send({request:j.request,done:true});update(j.bytes,true)}
+  if(j===job){
+   send({request:j.request,done:true});update(j.bytes,true)
+   if(batch)await nextFile(batch)
+  }
  }
 }

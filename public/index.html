@@ -20,11 +20,17 @@
 <small>Оставьте вкладку открытой до завершения скачивания.</small></div>
 </div>
 <input type="file" id="input" multiple hidden>
-<button id="drop">
+<input type="file" id="folderInput" webkitdirectory multiple hidden>
+<div id="drop">
 <img src="/folder.svg" alt="" width="162">
-<strong>Перетащите файлы сюда</strong>
-<span>или <u>выберите на устройстве</u></span>
-</button>
+<strong>Перетащите файлы или папку</strong>
+<span>или выберите <button id="choose"><u>файлы</u></button> или <button id="folder"><u>папку</u></button></span>
+</div>
+<small id="summary" hidden></small>
+<div id="downloads" hidden>
+<button class="primary" id="zip"><i data-icon="down"></i>Скачать всё в ZIP</button>
+<button id="saveFolder" hidden>Сохранить всё в папку</button>
+</div>
 <div id="files"></div>
 <div id="progress" hidden><div class="between"><strong id="direction"></strong><b id="percent"></b></div><progress max="1"></progress><div class="between"><small id="volume"></small><small id="speed"></small></div><button id="cancel" hidden>Отменить передачу</button></div>
 <button id="create" class="primary">Создать канал<i data-icon="arrow"></i></button>
@@ -36,11 +42,12 @@
 <dialog><button id="close" aria-label="Закрыть"><i data-icon="x"></i></button>
 <h2>Как это работает?</h2>
 <h3>1. Создайте канал</h3>
-Выберите файлы до 50 ГБ каждый. Их можно добавить и после создания канала.
+Перетащите папку или выберите файлы до 50 ГБ каждый. В канале помещается до 5 000 файлов и пустых папок. Чтобы включить пустые папки, используйте перетаскивание. Их можно добавить и после создания канала.
 <h3>2. Передайте ссылку лично</h3>
 Скопируйте её целиком, включая ключ после #. Доступ на 72 часа с момента создания закрепляется за первым браузером, открывшим ссылку. Не используйте режим инкогнито и не очищайте данные сайта.
 <h3>3. Оставьте вкладки открытыми</h3>
 Когда получатель нажмёт «Скачать», браузеры начнут передачу через сервер. Файлы и их названия защищены AES-GCM и не сохраняются на сервере. После перезагрузки отправителю нужно заново выбрать файлы, а получателю начать скачивание сначала.
+<p>«Скачать всё в ZIP» сохраняет структуру папок без сжатия. В поддерживаемых браузерах можно сохранить всё в новую папку FileTrans без архива.</p>
 <p>Для больших файлов рекомендуем Chrome или Edge на компьютере и достаточно свободного места на диске.</p>
 </dialog><output hidden></output>
 </body></html>
