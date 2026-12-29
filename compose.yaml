@@ -1,0 +1,11 @@
+services:
+  filetrans:
+    build: .
+    ports: ["127.0.0.1:13240:8080"]
+    restart: unless-stopped
+    mem_limit: 512m
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./state:/data"]
+    logging:
+      options: {max-size: "5m", max-file: "2"}

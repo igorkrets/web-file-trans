@@ -1,0 +1,304 @@
+import {icon} from './visual.js'
+const $=id=>document.getElementById(id)
+const drop=$('drop'), create=$('create'), status=$('status'), dialog=document.querySelector('dialog')
+const random=n=>crypto.getRandomValues(new Uint8Array(n))
+const hex=bytes=>Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('')
+const encode=s=>new TextEncoder().encode(s)
+const limit=50*1024**3, chunk=1024**2
+let id=location.pathname.split('/')[2], secret=location.hash.slice(1)
+let ws,key,owner=true,online=false,items=[],job,toastTimer,stopped=false,token,invite
+function toast(text){
+ const el=document.querySelector('output')
+ el.textContent=text;el.hidden=false
+ clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.hidden=true,4500)
+}
+$('help').onclick=()=>dialog.showModal()
+$('close').onclick=()=>dialog.close()
+$('copy').onclick=async()=>{
+ try{await navigator.clipboard.writeText($('url').value);toast('Ссылка скопирована')}
+ catch{$('url').select();toast('Скопируйте выделенную ссылку')}
+}
+$('url').onclick=()=>$('url').select()
+const network=()=>$('network').textContent=navigator.onLine?'В сети':'Нет сети'
+window.ononline=window.onoffline=network
+network()
+window.onbeforeunload=e=>{
+ if(job?.writer||owner&&id&&items.length){e.preventDefault();e.returnValue=true}
+}
+$('cancel').onclick=()=>fail()
+function size(n){
+ const i=Math.min(3,Math.max(0,Math.floor(Math.log2(n||1)/10)))
+ return (n/1024**i).toLocaleString('ru',{maximumFractionDigits:2})+' '+['Б','КБ','МБ','ГБ'][i]
+}
+function add(files){
+ if(!owner)return
+ for(const file of files){
+  if(file.size>limit){toast('Размер одного файла не должен превышать 50 ГБ');continue}
+  if(items.length>=200){toast('В канале может быть до 200 файлов');break}
+  items.push({file,name:file.name,size:file.size,id:hex(random(12))})
+ }
+ render();publish()
+}
+drop.onclick=()=>$('input').click()
+$('input').onchange=e=>{add(e.target.files);e.target.value=''}
+window.ondragover=e=>{e.preventDefault();drop.classList.add('over')}
+window.ondragleave=()=>drop.classList.remove('over')
+window.ondrop=e=>{e.preventDefault();window.ondragleave();add(e.dataTransfer.files)}
+function render(){
+ $('cancel').hidden=!job
+ drop.classList.toggle('compact',!!items.length)
+ $('files').replaceChildren(...items.map(item=>{
+  const row=document.createElement('div')
+  row.className='row'
+  row.innerHTML='<i>'+icon('file')+'</i><div><strong></strong><small></small></div><button></button>'
+  row.querySelector('strong').textContent=item.name
+  row.querySelector('small').textContent=size(item.size)
+  const btn=row.querySelector('button')
+  btn.innerHTML=owner?icon('x'):icon('down')+'Скачать'
+  btn.setAttribute('aria-label',owner?'Убрать файл':'Скачать')
+  btn.disabled=owner?job?.item===item:!!job||!online
+  btn.onclick=()=>{
+   if(!owner)return download(item)
+   items=items.filter(x=>x!==item);render();publish()
+  }
+  return row
+ }))
+ if(id&&online)status.textContent=owner?'Получатель подключён':items.length?'Файлы для скачивания':'Ожидаем файлы'
+}
+function publish(){
+ if(online&&owner)send({list:items.map(({name,size,id})=>({name,size,id}))})
+}
+function errorPage(message){
+ stopped=true;online=false;items=[];render()
+ $('session').hidden=create.hidden=drop.hidden=$('progress').hidden=true
+ $('title').textContent='Канал недоступен'
+ $('intro').textContent=message
+ $('new').hidden=false
+}
+async function init(){
+ if(id&&!/^[a-f0-9]{64}$/.test(secret))return errorPage('Нужна полная ссылка с ключом после #')
+ try{
+  secret=secret||hex(random(32))
+  token=id&&localStorage.getItem('ft:'+id)||hex(random(32))
+  localStorage.setItem('ft:'+(id||'test'),token)
+  localStorage.removeItem('ft:test')
+  invite=hex(await crypto.subtle.digest('SHA-256',encode('access:'+secret)))
+  key=await crypto.subtle.importKey('raw',Uint8Array.from(secret.match(/../g),s=>parseInt(s,16)),'AES-GCM',false,['encrypt','decrypt'])
+  connect()
+ }catch{errorPage('Разрешите хранение данных сайта и откройте ссылку в современном браузере')}
+}
+create.onclick=()=>{create.disabled=true;init()}
+if(id){
+ create.hidden=drop.hidden=true
+ $('title').textContent='Подключение…'
+ $('intro').textContent='Проверяем доступ к каналу'
+ init()
+}
+function connect(){
+ const sock=ws=new WebSocket('wss://'+location.host+'/socket')
+ sock.binaryType='arraybuffer'
+ sock.onopen=()=>sock.send(JSON.stringify({id,token,invite,create:!id}))
+ let incoming=Promise.resolve()
+ sock.onmessage=e=>{
+  incoming=incoming.then(async()=>{
+   if(ws!==sock||sock.readyState!==1)return
+   if(typeof e.data==='string')return control(JSON.parse(e.data))
+   const data=await decrypt(e.data)
+   if(ws===sock&&sock.readyState===1)await receive(data)
+  }).catch(()=>{fail();toast('Не удалось проверить или записать данные')})
+ }
+ sock.onclose=()=>{
+  if(stopped)return
+  offline()
+  if(!id){create.disabled=false;toast('Нет связи с сервером. Попробуйте ещё раз');return}
+  status.textContent='Восстанавливаем соединение…'
+  setTimeout(connect,2500)
+ }
+}
+function control(msg){
+ if(msg.error)return errorPage({
+  duplicate:'Канал уже открыт в другой вкладке.',
+  locked:'Канал уже закреплён за другим получателем.',
+  expired:'Ссылка истекла или канал не существует.',
+  invalid:'Проверьте ссылку и ключ шифрования.',
+  busy:'Сервис занят. Повторите попытку позже.'
+ }[msg.error])
+ if(msg.id){
+  id=msg.id;owner=msg.role===0
+  localStorage.setItem('ft:'+id,token)
+  history.replaceState(null,'','/trans/'+id+'#'+secret)
+  $('url').value=location.href
+  $('session').hidden=false;create.hidden=true
+  $('share').hidden=drop.hidden=!owner
+  $('title').textContent=owner?'Канал создан':'Приём файлов'
+  $('intro').textContent=owner?'Отправьте ссылку одному получателю':'Этот канал закреплён за вашим браузером'
+  $('expiry').textContent='До '+new Date(msg.expires*1000).toLocaleString('ru',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'})
+  offline()
+  if(!owner&&navigator.serviceWorker)navigator.serviceWorker.register('/sw.js').catch(()=>{})
+ }else if(msg.online){
+  online=true;render();publish()
+ }else offline()
+}
+function offline(){
+ online=false
+ if(job)fail(false)
+ if(!owner)items=[]
+ status.textContent=owner?'Ожидаем получателя':'Ожидаем отправителя'
+ render()
+}
+
+// Ordered authenticated messages. Binary frames bind each chunk to its request and offset.
+let outgoing=Promise.resolve()
+function send(message){
+ const socket=ws,iv=random(12)
+ const bytes=message instanceof Uint8Array?message:encode(JSON.stringify(message))
+ const encrypted=crypto.subtle.encrypt({name:'AES-GCM',iv},key,bytes)
+ outgoing=outgoing.then(async()=>{
+  const body=new Uint8Array(await encrypted)
+  const packet=new Uint8Array(12+body.length)
+  packet.set(iv);packet.set(body,12)
+  if(online&&socket===ws&&socket.readyState===1)socket.send(packet)
+ }).catch(()=>socket.close())
+ return outgoing
+}
+async function decrypt(packet){
+ return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(packet,0,12)},key,new Uint8Array(packet,12)))
+}
+function begin(item,request){
+ job={item,request,bytes:0,sent:0,time:performance.now(),last:0}
+ $('progress').hidden=false
+ $('direction').textContent=owner?'Отдача':'Приём'
+ $('speed').textContent='0 Б/с'
+ update(0);render()
+ return job
+}
+function update(bytes,end=false){
+ const j=job, total=j.item.size, now=performance.now()
+ j.bytes=bytes
+ if(now-j.time>350||(end&&j.last===0)){
+  $('speed').textContent=size((bytes-j.last)*1000/Math.max(1,now-j.time))+'/с'
+  j.last=bytes;j.time=now
+ }
+ const fraction=end?1:bytes/(total||1)
+ document.querySelector('progress').value=fraction
+ $('percent').textContent=Math.floor(100*fraction)+'%'
+ $('volume').textContent=size(bytes)+' из '+size(total)
+ if(end){
+  $('direction').textContent=owner?'Передано':'Принято'
+  job=null;render()
+ }
+}
+function fail(notify=true){
+ if(!job)return
+ const j=job;job=null
+ if(notify&&online)send({request:j.request,cancel:true})
+ j.writer?.abort().catch(()=>{})
+ $('direction').textContent='Передача прервана'
+ render()
+}
+async function download(item){
+ const j=begin(item,hex(random(16)))
+ try{
+  if(window.showSaveFilePicker){
+   const handle=await showSaveFilePicker({suggestedName:item.name})
+   j.writer=await handle.createWritable()
+  }else j.writer=await streamDownload(item)
+  if(job!==j)return j.writer.abort()
+  send({get:item.id,request:j.request})
+ }catch(e){
+  if(job===j)fail(false)
+  if(e.name!=='AbortError')toast('Не удалось начать загрузку. Попробуйте Chrome или Edge на компьютере.')
+ }
+}
+async function streamDownload(item){
+ const sw=(await timeout(navigator.serviceWorker.ready)).active
+ if(!navigator.serviceWorker.controller){
+  await timeout(new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true})))
+ }
+ const {port1:port,port2}=new MessageChannel(), path='/save/'+hex(random(16))
+ let ready,pull,rejectPull
+ const started=new Promise(resolve=>ready=resolve)
+ function next(){
+  pull=new Promise((resolve,reject)=>{
+   port.onmessage=({data})=>{
+    if(data==='ready')ready()
+    if(data==='pull')resolve()
+    if(data==='cancel')reject(new Error('cancel'))
+   }
+   rejectPull=reject
+  })
+  pull.catch(()=>{})
+ }
+ next()
+ sw.postMessage({path,name:item.name,size:item.size},[port2])
+ await timeout(started)
+ const a=document.createElement('a')
+ a.href=path;a.click()
+ await timeout(pull)
+ return {
+  async write(bytes){await pull;next();port.postMessage(bytes.buffer,[bytes.buffer])},
+  async close(){port.postMessage('end')},
+  async abort(){rejectPull();port.postMessage('abort')}
+ }
+}
+function timeout(operation){
+ let timer
+ const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('timeout')),15000)})
+ return Promise.race([operation,deadline]).finally(()=>clearTimeout(timer))
+}
+async function pump(j){
+ if(j.running)return
+ j.running=true
+ try{
+  while(job===j&&j.sent-j.bytes<16*chunk&&j.sent<j.item.size){
+   const start=j.sent
+   const slice=await j.item.file.slice(start,start+chunk).arrayBuffer()
+   if(job!==j)return
+   if(!slice.byteLength)throw Error()
+   const frame=new Uint8Array(37+slice.byteLength)
+   frame.set(encode(j.request),1)
+   new DataView(frame.buffer).setUint32(33,start/chunk)
+   frame.set(new Uint8Array(slice),37)
+   j.sent+=slice.byteLength
+   send(frame)
+  }
+  if(j.sent===j.item.size&&!j.finished&&job===j){
+   j.finished=true;send({request:j.request,end:true})
+  }
+ }catch{if(job===j)fail()}finally{j.running=false}
+}
+const decode=bytes=>new TextDecoder().decode(bytes)
+async function receive(data){
+ const j=job
+ if(data[0]===0){
+  if(owner||!j||decode(data.subarray(1,33))!==j.request)return
+  if(new DataView(data.buffer).getUint32(33)*chunk!==j.bytes||
+     data.length-37!==Math.min(chunk,j.item.size-j.bytes))return fail()
+  const count=j.bytes+data.length-37
+  await j.writer.write(data.slice(37))
+  if(j===job){update(count);send({request:j.request,ack:count})}
+  return
+ }
+ const msg=JSON.parse(decode(data))
+ if(!owner&&msg.list){
+  items=msg.list.filter(x=>Number.isSafeInteger(x.size)&&x.size>=0&&x.size<=limit)
+  render();return
+ }
+ if(owner&&msg.get){
+  const item=items.find(i=>i.id===msg.get)
+  if(!item||j)return send({request:msg.request,cancel:true})
+  pump(begin(item,msg.request));return
+ }
+ if(!j||msg.request!==j.request)return
+ if(msg.cancel)return fail(false)
+ if(owner){
+  if(msg.done&&j.sent===j.item.size)return update(j.sent,true)
+  if(Number.isSafeInteger(msg.ack)&&msg.ack>j.bytes&&msg.ack<=j.sent){
+   update(msg.ack);pump(j)
+  }
+ }else if(msg.end){
+  if(j.bytes!==j.item.size)return fail()
+  await j.writer.close()
+  if(j===job){send({request:j.request,done:true});update(j.bytes,true)}
+ }
+}

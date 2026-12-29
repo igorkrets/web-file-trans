@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileTrans — защищённая передача файлов</title>
+<link rel="icon" href="/mark.svg">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+<body>
+<canvas aria-hidden="true"></canvas>
+<header><a href="/"><img src="/mark.svg" width="38" alt="">FileTrans</a>
+<button id="help"><i data-icon="help"></i>Как это работает?</button></header>
+<main>
+<h1 id="title">Передача файлов<span>.</span></h1>
+<p id="intro">Отправляйте файлы до <b>50 ГБ</b> без регистрации</p>
+<section>
+<div id="session" hidden>
+<div class="between"><strong id="status" role="status"></strong><small id="expiry"></small></div>
+<div id="share"><div class="link"><input id="url" aria-label="Ссылка на канал" readonly><button id="copy" aria-label="Копировать ссылку"><i data-icon="copy"></i></button></div>
+<small>Оставьте вкладку открытой до завершения скачивания.</small></div>
+</div>
+<input type="file" id="input" multiple hidden>
+<button id="drop">
+<img src="/folder.svg" alt="" width="162">
+<strong>Перетащите файлы сюда</strong>
+<span>или <u>выберите на устройстве</u></span>
+</button>
+<div id="files"></div>
+<div id="progress" hidden><div class="between"><strong id="direction"></strong><b id="percent"></b></div><progress max="1"></progress><div class="between"><small id="volume"></small><small id="speed"></small></div><button id="cancel" hidden>Отменить передачу</button></div>
+<button id="create" class="primary">Создать канал<i data-icon="arrow"></i></button>
+<a id="new" href="/" class="primary" hidden>Создать новый канал</a>
+</section>
+<aside><span><i data-icon="shield"></i>Сквозное шифрование</span><span><i data-icon="clock"></i>Ссылка на 3 суток</span><span><i data-icon="users"></i>Один получатель</span></aside>
+</main>
+<footer><span>© 2026 FileTrans</span><span><em></em> <span id="network">В сети</span></span></footer>
+<dialog><button id="close" aria-label="Закрыть"><i data-icon="x"></i></button>
+<h2>Как это работает?</h2>
+<h3>1. Создайте канал</h3>
+Выберите файлы до 50 ГБ каждый. Их можно добавить и после создания канала.
+<h3>2. Передайте ссылку лично</h3>
+Скопируйте её целиком, включая ключ после #. Доступ на 72 часа с момента создания закрепляется за первым браузером, открывшим ссылку. Не используйте режим инкогнито и не очищайте данные сайта.
+<h3>3. Оставьте вкладки открытыми</h3>
+Когда получатель нажмёт «Скачать», браузеры начнут передачу через сервер. Файлы и их названия защищены AES-GCM и не сохраняются на сервере. После перезагрузки отправителю нужно заново выбрать файлы, а получателю начать скачивание сначала.
+<p>Для больших файлов рекомендуем Chrome или Edge на компьютере и достаточно свободного места на диске.</p>
+</dialog><output hidden></output>
+</body></html>
